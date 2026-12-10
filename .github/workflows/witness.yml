@@ -1,0 +1,126 @@
+# WITNESS — the watchdog that watches the watchdog.
+#
+# Sir, 2026-12-10: "watchdog Cloudflare-এ বাইরে রাখা, যাতে gateway/watchdog মরে
+# গেলেও Guardian তুলতে পারে."
+#
+# WHY GITHUB AND NOT CLOUDFLARE: everything else in this stack lives in one
+# Cloudflare account. If that account is suspended, a bad deploy lands, or the
+# Workers platform has an outage, then Guardian, the proxy, and the cron all stop
+# together — and nothing is left to notice. GitHub Actions runs on Microsoft's
+# infrastructure with its own scheduler, so it survives exactly the failure the
+# other layers cannot.
+#
+# WHAT IT DOES: once every 10 minutes, ask Guardian Omega for /status. If that
+# fails, or every box is unhealthy, shout in the run log and open an issue so the
+# failure is visible without anyone watching. It never restarts anything: a
+# witness that takes action becomes another thing that can be wrong.
+name: WITNESS — Guardian Omega liveness
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: witness
+  cancel-in-progress: false
+
+jobs:
+  witness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask Guardian Omega
+        id: ask
+        run: |
+          set -uo pipefail
+          URL="https://guardian-omega.admissionhub.workers.dev/status"
+          code=$(curl -sS -m 30 -o /tmp/status.json -w '%{http_code}' "$URL" || echo 000)
+          echo "http=$code"
+          if [ "$code" != "200" ]; then
+            echo "verdict=UNREACHABLE" >> "$GITHUB_OUTPUT"
+            echo "::error::Guardian Omega did not answer (http $code)"
+            exit 0
+          fi
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          d = json.load(open("/tmp/status.json"))
+          boxes = d.get("boxes") or []
+          bad = [b for b in boxes if b.get("verdict") not in ("HEALTHY",)]
+          print(f"boxes={len(boxes)}")
+          print(f"unhealthy={len(bad)}")
+          print("verdict=" + ("ALL_HEALTHY" if boxes and not bad else ("NO_DATA" if not boxes else "DEGRADED")))
+          for b in bad[:5]:
+              print(f"note={b.get('box','?')[:20]} {b.get('verdict')}")
+          PY
+          cat /tmp/status.json | head -c 1200
+
+      - name: Report the verdict
+        run: |
+          echo "verdict = ${{ steps.ask.outputs.verdict }}"
+          echo "boxes   = ${{ steps.ask.outputs.boxes }}"
+          echo "unhealthy = ${{ steps.ask.outputs.unhealthy }}"
+
+      - name: Raise an issue when something is wrong
+        if: steps.ask.outputs.verdict != 'ALL_HEALTHY'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const v = '${{ steps.ask.outputs.verdict }}';
+            const unhealthy = '${{ steps.ask.outputs.unhealthy }}';
+            const title = `WITNESS: Guardian Omega reports ${v}`;
+            // One open issue at a time: a watchdog that files an issue every ten
+            // minutes trains you to ignore its issues.
+            const open = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo,
+              state: 'open', labels: 'witness', per_page: 5,
+            });
+            if (open.data.length) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: open.data[0].number,
+                body: `Still ${v} at ${new Date().toISOString()} — unhealthy boxes: ${unhealthy}`,
+              });
+              return;
+            }
+            await github.rest.issues.create({
+              owner: context.repo.owner, repo: context.repo.repo,
+              title,
+              labels: ['witness'],
+              body: [
+                `Guardian Omega reported **${v}** at ${new Date().toISOString()}.`,
+                ``,
+                `Unhealthy boxes: ${unhealthy}`,
+                ``,
+                `Status endpoint: https://guardian-omega.admissionhub.workers.dev/status`,
+                ``,
+                `This issue is opened by the GitHub-side witness, which exists so that`,
+                `a Cloudflare-wide failure cannot hide itself. It does not restart`,
+                `anything — check the endpoint, then act.`,
+              ].join('\n'),
+            });
+
+      - name: Close the issue when everything is healthy again
+        if: steps.ask.outputs.verdict == 'ALL_HEALTHY'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const open = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo,
+              state: 'open', labels: 'witness', per_page: 5,
+            });
+            for (const i of open.data) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: i.number,
+                body: `Recovered — all boxes HEALTHY at ${new Date().toISOString()}.`,
+              });
+              await github.rest.issues.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: i.number, state: 'closed',
+              });
+            }
