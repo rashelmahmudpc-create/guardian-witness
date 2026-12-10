@@ -18,7 +18,7 @@ name: WITNESS — Guardian Omega liveness
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -38,6 +38,16 @@ jobs:
         id: ask
         run: |
           set -uo pipefail
+          # Drive the supervisor from OUTSIDE Cloudflare. The account already uses
+          # all 5 free cron triggers, so omega cannot own one; and sir asked for
+          # the watchdog to live outside anyway ("watchdog Cloudflare-এ বাইরে
+          # রাখা"). This run both triggers the check and reads the result, so a
+          # Cloudflare-wide cron failure cannot silently stop supervision.
+          echo "--- triggering /check ---"
+          curl -sS -m 60 -o /tmp/check.json -w 'check http=%{http_code}\n' \
+            "https://guardian-omega.admissionhub.workers.dev/check" || true
+          head -c 600 /tmp/check.json || true
+          echo
           URL="https://guardian-omega.admissionhub.workers.dev/status"
           code=$(curl -sS -m 30 -o /tmp/status.json -w '%{http_code}' "$URL" || echo 000)
           echo "http=$code"
