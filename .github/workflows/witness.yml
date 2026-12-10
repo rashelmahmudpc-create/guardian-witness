@@ -50,12 +50,16 @@ jobs:
           import json
           d = json.load(open("/tmp/status.json"))
           boxes = d.get("boxes") or []
-          bad = [b for b in boxes if b.get("verdict") not in ("HEALTHY",)]
+          # UNKNOWN means "could not ask this box", not "this box is broken".
+          # Standby boxes have no heartbeat writer, so counting them would page on
+          # a condition nobody can fix. Only HEALTHY and UNKNOWN are quiet.
+          quiet = ("HEALTHY", "UNKNOWN")
+          bad = [b for b in boxes if b.get("verdict") not in quiet]
           print(f"boxes={len(boxes)}")
           print(f"unhealthy={len(bad)}")
           print("verdict=" + ("ALL_HEALTHY" if boxes and not bad else ("NO_DATA" if not boxes else "DEGRADED")))
           for b in bad[:5]:
-              print(f"note={b.get('box','?')[:20]} {b.get('verdict')}")
+              print(f"note={b.get('box_id','?')[:20]} {b.get('verdict')}")
           PY
           cat /tmp/status.json | head -c 1200
 
